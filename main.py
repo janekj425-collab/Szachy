@@ -22,8 +22,12 @@ WIN_H = BOARD_SIZE + 40
 BASE_DIR = Path(__file__).resolve().parent
 HEADERS = {"User-Agent": "PygameStockfishAnalyzer/1.0"}
 
-LIGHT_SQ = (238, 214, 177)
-DARK_SQ = (176, 130, 92)
+# Zachowujemy głębokość 18; przyspieszenie daje selektywne MultiPV (drugi wariant tylko gdy zagrano najlepszy ruch).
+ANALYSIS_DEPTH = 18
+
+# Kolory planszy zbliżone do widoku Chess.com ze zrzutu użytkownika.
+LIGHT_SQ = (239, 231, 218)
+DARK_SQ = (76, 145, 166)
 LAST_SQ_LIGHT = (246, 214, 106, 120)
 LAST_SQ_DARK = (218, 178, 66, 130)
 
@@ -362,9 +366,13 @@ def wp_from_score(pov_score: chess.engine.PovScore, side: chess.Color) -> float:
     return 1.0 / (1.0 + math.exp(-0.00368208 * cp))
 
 
-def analyse_position(engine: chess.engine.SimpleEngine, board: chess.Board, depth: int) -> dict:
+def analyse_position(engine: chess.engine.SimpleEngine, board: chess.Board, depth: int, multipv: int = 1) -> dict:
     rep_flag = board.is_repetition(2)
-    cache_key = (board.epd(), board.halfmove_clock, rep_flag, depth)
+    # Repetition history affects draw claims and therefore the engine score.
+    # Include the complete move history so transpositions from different games
+    # cannot incorrectly reuse a cached evaluation.
+    history_key = tuple(m.uci() for m in board.move_stack)
+    cache_key = (board.fen(), board.halfmove_clock, rep_flag, history_key, depth, multipv)
     if cache_key in EVAL_CACHE:
         return EVAL_CACHE[cache_key]
 
@@ -382,7 +390,7 @@ def analyse_position(engine: chess.engine.SimpleEngine, board: chess.Board, dept
         raise ValueError(f"Nieprawidłowa pozycja szachowa (FEN: {board.fen()})")
 
     legal_count = board.legal_moves.count()
-    mpv = min(2, max(1, legal_count))
+    mpv = min(max(1, int(multipv)), max(1, legal_count))
     infos = engine.analyse(
         board,
         chess.engine.Limit(depth=depth),
@@ -609,7 +617,7 @@ def _configure_stockfish_19(engine: chess.engine.SimpleEngine, threads: int):
     if "Threads" in available:
         cfg["Threads"] = threads
     if "Hash" in available:
-        cfg["Hash"] = 512
+        cfg["Hash"] = 256
     if "UCI_ShowWDL" in available:
         cfg["UCI_ShowWDL"] = True
     if "UCI_AnalyseMode" in available:
@@ -624,13 +632,23 @@ def _configure_stockfish_19(engine: chess.engine.SimpleEngine, threads: int):
 
 
 def _popen_stockfish():
+    if not STOCKFISH_EXE.exists() or not STOCKFISH_EXE.is_file():
+        raise FileNotFoundError(
+            "Nie znaleziono Stockfish. Umieść stockfish.exe obok main.py "
+            "albo w folderze stockfish."
+        )
     kwargs = {}
     if hasattr(subprocess, "CREATE_NO_WINDOW"):
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-    return chess.engine.SimpleEngine.popen_uci(str(STOCKFISH_EXE), **kwargs)
+    try:
+        return chess.engine.SimpleEngine.popen_uci(str(STOCKFISH_EXE), **kwargs)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Nie można uruchomić silnika Stockfish ({STOCKFISH_EXE.name}): {exc}"
+        ) from exc
 
 
-def analyze_pgn_states(pgn_text: str, depth: int = 18, progress_cb=None):
+def analyze_pgn_states(pgn_text: str, depth: int = ANALYSIS_DEPTH, progress_cb=None):
     game = chess.pgn.read_game(io.StringIO(pgn_text))
     if game is None or not list(game.mainline_moves()):
         raise ValueError("Niepoprawny lub pusty PGN.")
@@ -672,6 +690,15 @@ def analyze_pgn_states(pgn_text: str, depth: int = 18, progress_cb=None):
             san_move = board.san(move)
             board_before = board.copy(stack=True)
             ana_before = ana
+
+            # Dodatkowy drugi wariant liczymy tylko wtedy, gdy gracz zagrał
+            # najlepszy ruch Stockfisha. Dzięki temu zachowujemy informację
+            # potrzebną do oznaczenia ruchu jako „Świetny”, ale nie liczymy
+            # MultiPV=2 dla każdej pozycji.
+            if (move == ana_before.get("best") and ana_before.get("legal", 0) > 1
+                    and ana_before.get("gap", 0.0) == 0.0):
+                ana_before = analyse_position(engine, board, depth, multipv=2)
+                ana = ana_before
 
             board.push(move)
             board_after = board.copy(stack=True)
@@ -828,14 +855,25 @@ def draw_eval_bar(screen: pygame.Surface, ratio: float, eval_text: str, flipped:
     screen.blit(surf, surf.get_rect(center=(EVAL_BAR_W // 2, lbl_y)))
 
 
-def draw_board_layer(screen: pygame.Surface, board_img, offset_x: int):
+def draw_board_layer(screen: pygame.Surface, board_img, offset_x: int, flipped: bool = False):
     if board_img is not None:
         screen.blit(board_img, (offset_x, 0))
         return
     for r in range(8):
         for c in range(8):
             color = LIGHT_SQ if (r + c) % 2 == 0 else DARK_SQ
-            pygame.draw.rect(screen, color, (offset_x + c * SQ, r * SQ, SQ, SQ))
+            cell = pygame.Rect(offset_x + c * SQ, r * SQ, SQ, SQ)
+            pygame.draw.rect(screen, color, cell)
+            # Delikatna tekstura ukośnych smug na niebieskich polach.
+            if (r + c) % 2:
+                stripe = (91, 158, 177)
+                for k in range(-SQ, SQ * 2, 22):
+                    x1 = max(cell.left, cell.left + k)
+                    y1 = max(cell.top, cell.top - k)
+                    x2 = min(cell.right, cell.left + k + SQ)
+                    y2 = min(cell.bottom, cell.top - k + SQ)
+                    if x1 <= x2 and y1 <= y2:
+                        pygame.draw.line(screen, stripe, (x1, y1), (x2, y2), 2)
 
 
 def draw_last_move_highlight(screen: pygame.Surface, move: chess.Move | None, offset_x: int, flipped: bool):
@@ -1327,7 +1365,7 @@ def draw_counts_table_card(
     pygame.draw.rect(screen, (42, 48, 64), w_box, border_radius=7)
     pygame.draw.rect(screen, (42, 48, 64), b_box, border_radius=7)
 
-    lbl_gr = font_small.render("Ranking", True, TEXT_MUTED)
+    lbl_gr = font_small.render("Szacunkowy ranking", True, TEXT_MUTED)
     screen.blit(lbl_gr, lbl_gr.get_rect(midleft=(rect.x + 12, w_box.centery)))
 
     w_r_surf = font_small.render(str(report.get("white_rating", 1500)), True, TEXT_MAIN)
@@ -1366,7 +1404,37 @@ def main():
     fancy_bg = build_fancy_backdrop(custom_bg)
     
     analysis_flipped = False
-    states, report = analyze_pgn_states(SAMPLE_PGN, depth=18)
+    # Start with a valid empty position. The window must appear immediately;
+    # engine analysis starts only after the user pastes a PGN and presses Analiza.
+    empty_counts = {
+        chess.WHITE: {name: 0 for name in TAG_ORDER},
+        chess.BLACK: {name: 0 for name in TAG_ORDER},
+    }
+    states = [{
+        "board": chess.Board(),
+        "last_move": None,
+        "last_san": "",
+        "best_move": None,
+        "eval_text": "0.00",
+        "eval_ratio": 0.5,
+        "move_tag": "Start",
+        "move_symbol": "",
+        "pawn_loss": 0.0,
+        "win_drop": 0.0,
+        "side_moving": None,
+        "ply": 0,
+        "engine_name": "Stockfish",
+    }]
+    report = {
+        "white_name": "Białe",
+        "black_name": "Czarne",
+        "opening": "Wklej PGN, aby rozpocząć analizę",
+        "counts": empty_counts,
+        "white_acc": 0.0,
+        "black_acc": 0.0,
+        "white_rating": 0,
+        "black_rating": 0,
+    }
     idx_move = 0
 
     app_mode = "analysis"
@@ -1482,6 +1550,7 @@ def main():
 
     def start_analysis(query_text: str, direct_pgn: str | None = None):
         nonlocal analyzing, app_mode, active_subtab
+        nonlocal status_msg, status_is_error, progress_val
         app_mode = "analysis"
         active_subtab = "summary"
         with lock:
@@ -1507,7 +1576,7 @@ def main():
                     ratio = (cur / total) if total > 0 else 1.0
                     set_status(msg, False, ratio)
 
-                new_states, new_report = analyze_pgn_states(pgn_str, depth=18, progress_cb=on_progress)
+                new_states, new_report = analyze_pgn_states(pgn_str, depth=ANALYSIS_DEPTH, progress_cb=on_progress)
                 with lock:
                     result_holder["states"] = new_states
                     result_holder["report"] = new_report
