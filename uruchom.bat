@@ -1,0 +1,1 @@
+@echo off\r\ncd /d "%~dp0"\r\npy -m pip install -r requirements.txt\r\nif errorlevel 1 (\r\n  echo Nie udalo sie zainstalowac bibliotek.\r\n  pause\r\n  exit /b 1\r\n)\r\npy main_poprawiony.py\r\nif errorlevel 1 pause\r\n

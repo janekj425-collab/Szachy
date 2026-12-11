@@ -1,0 +1,1 @@
+python-chess>=1.999\npygame>=2.5.0\nrequests>=2.31.0\n
